@@ -253,6 +253,19 @@ function cardioKcal(met,minutes,weight){return met*3.5*(weight||70)/200*minutes;
 function cardioPerHour(met,weight){return Math.round(cardioKcal(met,60,weight));}
 // 重訓總量
 function workoutVolume(sets){return sets.reduce((s,x)=>s+num(x.weight)*num(x.reps),0);}
+// 重新計算某動作的整條「相較上次」鏈（新增/編輯/刪除後呼叫）
+async function recomputeStrengthDiffs(name){
+  const list=(await dbGetAll('workouts')).filter(w=>w.type==='strength'&&w.name===name)
+    .sort((a,b)=> a.date===b.date ? a.id-b.id : (a.date<b.date?-1:1));
+  let prev=null;
+  for(const w of list){
+    const vol=workoutVolume(w.sets);
+    w.volume=vol;
+    w.diff = prev===null ? null : vol-prev;
+    await dbPut('workouts',w);
+    prev=vol;
+  }
+}
 
 /* ---------- 全域狀態 ---------- */
 const state={tab:'today',date:todayStr(),calMonth:new Date(),profile:null,latestWeight:null};
@@ -337,17 +350,19 @@ async function viewToday(){
     </div>
     <div class="card" style="margin-top:12px">
       <h3>📋 今日訓練 (${workouts.length})</h3>
-      ${workouts.length?workouts.map(renderWorkoutLine).join(''):'<div class="empty-state">尚無訓練紀錄</div>'}
+      ${workouts.length?workouts.map(w=>`<div>${renderWorkoutLine(w)}<div class="row" style="gap:8px;margin:-2px 0 10px"><button class="btn-sm btn-ghost" data-editw="${w.id}">✏️ 編輯</button></div></div>`).join(''):'<div class="empty-state">尚無訓練紀錄</div>'}
     </div>
     <div class="card">
       <h3>📋 今日飲食 (${meals.length})</h3>
-      ${meals.length?meals.map(m=>`<div class="list-item between"><div><b>${esc(m.foodName)}</b> <span class="tag">${esc(m.amountLabel)}</span><br><span class="small muted">${round(m.kcal)} kcal · ${round(m.protein)}g 蛋白</span></div></div>`).join(''):'<div class="empty-state">尚無飲食紀錄</div>'}
+      ${meals.length?meals.map(m=>`<div class="list-item between"><div><b>${esc(m.foodName)}</b> <span class="tag">${esc(m.amountLabel)}</span><br><span class="small muted">${round(m.kcal)} kcal · ${round(m.protein)}g 蛋白</span></div><button class="btn-sm btn-ghost" data-editm="${m.id}">✏️</button></div>`).join(''):'<div class="empty-state">尚無飲食紀錄</div>'}
     </div>
   </div>`;
   el('todayBtn').onclick=()=>{state.date=todayStr();render();};
   el('logW').onclick=()=>openWeightSheet(d);
   el('qMeal').onclick=()=>{state.tab='diet';render();};
   el('qTrain').onclick=()=>{state.tab='train';render();};
+  root().querySelectorAll('[data-editw]').forEach(b=>b.onclick=()=>{const w=workouts.find(x=>x.id===Number(b.dataset.editw));if(!w)return;w.type==='strength'?openEditStrengthSheet(w):openEditCardioSheet(w);});
+  root().querySelectorAll('[data-editm]').forEach(b=>b.onclick=()=>{const m=meals.find(x=>x.id===Number(b.dataset.editm));if(m)openEditMealSheet(m);});
 }
 function renderWorkoutLine(w){
   if(w.type==='strength'){
@@ -435,7 +450,7 @@ async function viewTrain(){
     </div>
     <div class="card" style="margin-top:12px">
       <h3>📋 當日項目 (${workouts.length})</h3>
-      ${workouts.length?workouts.map(w=>`<div data-del="${w.id}">${renderWorkoutLine(w)}<button class="del" data-delw="${w.id}">刪除</button></div>`).join(''):'<div class="empty-state">尚無紀錄，點上方按鈕新增</div>'}
+      ${workouts.length?workouts.map(w=>`<div>${renderWorkoutLine(w)}<div class="row" style="gap:8px;margin:-2px 0 10px"><button class="btn-sm btn-ghost" data-editw="${w.id}">✏️ 編輯</button><button class="del" data-delw="${w.id}">刪除</button></div></div>`).join(''):'<div class="empty-state">尚無紀錄，點上方按鈕新增</div>'}
     </div>
     <div class="card">
       <h3>🎯 近7天部位平衡</h3>
@@ -449,7 +464,8 @@ async function viewTrain(){
   el('td').onclick=()=>{state.date=todayStr();render();};
   el('addStrength').onclick=()=>openStrengthSheet();
   el('addCardio').onclick=()=>openCardioSheet();
-  root().querySelectorAll('[data-delw]').forEach(b=>b.onclick=async()=>{await dbDel('workouts',Number(b.dataset.delw));toast('已刪除');render();});
+  root().querySelectorAll('[data-editw]').forEach(b=>b.onclick=()=>{const w=workouts.find(x=>x.id===Number(b.dataset.editw));if(!w)return;w.type==='strength'?openEditStrengthSheet(w):openEditCardioSheet(w);});
+  root().querySelectorAll('[data-delw]').forEach(b=>b.onclick=async()=>{const id=Number(b.dataset.delw);const w=workouts.find(x=>x.id===id);await dbDel('workouts',id);if(w&&w.type==='strength')await recomputeStrengthDiffs(w.name);toast('已刪除');render();});
 }
 
 /* 重訓新增 sheet */
@@ -510,12 +526,8 @@ async function openStrengthSheet(){
       const sets=setsArr.filter(s=>num(s.weight)>0&&num(s.reps)>0).map(s=>({weight:num(s.weight),reps:num(s.reps)}));
       if(!sets.length)return toast('請輸入重量與次數');
       const vol=workoutVolume(sets);
-      // 找上一次同動作
-      const all=(await dbGetAll('workouts')).filter(w=>w.type==='strength'&&w.name===chosen.name&&w.date<state.date)
-        .sort((a,b)=>a.date<b.date?1:-1);
-      let diff=null;
-      if(all.length){diff=vol-workoutVolume(all[0].sets);}
-      await dbAdd('workouts',{type:'strength',date:state.date,name:chosen.name,part:chosen.part,sets,volume:vol,diff});
+      await dbAdd('workouts',{type:'strength',date:state.date,name:chosen.name,part:chosen.part,sets,volume:vol,diff:null});
+      await recomputeStrengthDiffs(chosen.name);
       closeSheet();toast('已儲存訓練');render();
     }
     search.oninput=paintList;paintList();
@@ -558,11 +570,61 @@ async function openCardioSheet(){
       el('saveCa').onclick=async()=>{
         const m=num(el('caMin').value);if(m<=0)return toast('請輸入時間');
         const kcal=cardioKcal(chosen.met,m,weight);
-        await dbAdd('workouts',{type:'cardio',date:state.date,name:chosen.name,minutes:m,kcal});
+        await dbAdd('workouts',{type:'cardio',date:state.date,name:chosen.name,minutes:m,kcal,met:chosen.met});
         closeSheet();toast('已儲存運動');render();
       };
     }
     search.oninput=paint;paint();
+  });
+}
+
+/* 編輯已記錄的重訓 */
+function openEditStrengthSheet(w){
+  let setsArr=w.sets.map(s=>({weight:String(s.weight),reps:String(s.reps)}));
+  openSheet(`<h3>編輯：${esc(w.name)} <span class="chip part">${esc(w.part)}</span></h3>
+    <div class="small muted" style="margin-bottom:8px">${fmtDateLabel(w.date)}</div>
+    <div id="setsBox"></div>
+    <button class="btn-ghost btn-sm btn-block" id="addSet" style="margin-top:6px">＋ 增加一組</button>
+    <button class="btn-accent btn-block" id="saveStr" style="margin-top:10px">儲存修改</button>`,()=>{
+    function paintSets(){
+      const sb=el('setsBox');
+      sb.innerHTML=setsArr.map((s,i)=>`<div class="row" style="margin-top:6px">
+        <span class="small muted" style="width:42px">第${i+1}組</span>
+        <input inputmode="decimal" placeholder="重量kg" value="${s.weight}" data-w="${i}" style="text-align:center">
+        <span class="muted">×</span>
+        <input inputmode="numeric" placeholder="次數" value="${s.reps}" data-r="${i}" style="text-align:center">
+        ${setsArr.length>1?`<button class="del" data-rm="${i}">✕</button>`:''}
+      </div>`).join('');
+      sb.querySelectorAll('[data-w]').forEach(inp=>inp.oninput=()=>setsArr[Number(inp.dataset.w)].weight=inp.value);
+      sb.querySelectorAll('[data-r]').forEach(inp=>inp.oninput=()=>setsArr[Number(inp.dataset.r)].reps=inp.value);
+      sb.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>{setsArr.splice(Number(b.dataset.rm),1);paintSets();});
+    }
+    paintSets();
+    el('addSet').onclick=()=>{setsArr.push({weight:'',reps:''});paintSets();};
+    el('saveStr').onclick=async()=>{
+      const sets=setsArr.filter(s=>num(s.weight)>0&&num(s.reps)>0).map(s=>({weight:num(s.weight),reps:num(s.reps)}));
+      if(!sets.length)return toast('請輸入重量與次數');
+      w.sets=sets;w.volume=workoutVolume(sets);
+      await dbPut('workouts',w);
+      await recomputeStrengthDiffs(w.name);
+      closeSheet();toast('已更新訓練');render();
+    };
+  });
+}
+
+/* 編輯已記錄的有氧 */
+async function openEditCardioSheet(w){
+  const weight=await getLatestWeight(w.date)||70;
+  const met=(w.met!=null)?w.met:(w.minutes?w.kcal/(3.5*weight/200*w.minutes):6/(3.5*70/200*60));
+  openSheet(`<h3>編輯：${esc(w.name)}</h3>
+    <div class="small muted">${fmtDateLabel(w.date)} · 參考 ${cardioPerHour(met,weight)} kcal/時</div>
+    <label>運動時間（分鐘）</label>
+    <input id="caMin" inputmode="numeric" value="${w.minutes}">
+    <div class="small muted" id="caPrev" style="margin-top:6px"></div>
+    <button class="btn-blue btn-block" id="saveCa" style="margin-top:10px">儲存修改</button>`,()=>{
+    function prev(){const m=num(el('caMin').value);el('caPrev').innerHTML=`預估消耗：<b style="color:var(--accent)">${round(cardioKcal(met,m,weight))} kcal</b>`;return m;}
+    el('caMin').oninput=prev;prev();
+    el('saveCa').onclick=async()=>{const m=prev();if(m<=0)return toast('請輸入時間');w.minutes=m;w.met=met;w.kcal=cardioKcal(met,m,weight);await dbPut('workouts',w);closeSheet();toast('已更新運動');render();};
   });
 }
 
@@ -606,7 +668,8 @@ async function viewDiet(){
     <button class="btn-accent btn-block" id="addMeal">＋ 新增飲食</button>
     <div class="card" style="margin-top:12px">
       <h3>📋 當日飲食 (${meals.length})</h3>
-      ${meals.length?meals.map(m=>`<div class="list-item"><div class="between"><div><b>${esc(m.foodName)}</b> <span class="tag">${esc(m.amountLabel)}</span></div><button class="del" data-delm="${m.id}">刪除</button></div>
+      ${meals.length?meals.map(m=>`<div class="list-item"><div class="between"><div><b>${esc(m.foodName)}</b> <span class="tag">${esc(m.amountLabel)}</span></div>
+        <div class="row" style="gap:6px"><button class="btn-sm btn-ghost" data-editm="${m.id}">✏️</button><button class="del" data-delm="${m.id}">刪除</button></div></div>
         <div class="small muted">${round(m.kcal)} kcal · ${round(m.protein)}g 蛋白</div></div>`).join(''):'<div class="empty-state">尚無飲食紀錄</div>'}
     </div>
   </div>`;
@@ -615,6 +678,7 @@ async function viewDiet(){
   el('td').onclick=()=>{state.date=todayStr();render();};
   el('logW2').onclick=()=>openWeightSheet(d);
   el('addMeal').onclick=()=>openMealSheet();
+  root().querySelectorAll('[data-editm]').forEach(b=>b.onclick=()=>{const m=meals.find(x=>x.id===Number(b.dataset.editm));if(m)openEditMealSheet(m);});
   root().querySelectorAll('[data-delm]').forEach(b=>b.onclick=async()=>{await dbDel('meals',Number(b.dataset.delm));toast('已刪除');render();});
 }
 function dietStatus(eaten,protein,burned,t){
@@ -684,11 +748,36 @@ async function openMealSheet(){
       el('saveMeal').onclick=async()=>{
         const {k,p,a}=prev();if(a<=0)return toast('請輸入份量');
         const label=per100?`${a}g`:`${a} ${chosen.serving}`;
-        await dbAdd('meals',{date:state.date,foodName:chosen.name,amount:a,amountLabel:label,kcal:k,protein:p});
+        await dbAdd('meals',{date:state.date,foodName:chosen.name,amount:a,amountLabel:label,kcal:k,protein:p,
+          basis:chosen.basis,unitKcal:chosen.kcal,unitProtein:chosen.protein,serving:chosen.serving});
         closeSheet();toast('已加入飲食');render();
       };
     }
     search.oninput=paint;paint();
+  });
+}
+
+/* 編輯已記錄的飲食 */
+function openEditMealSheet(m){
+  const per100=m.basis==='per100g';
+  const hasUnit=(m.unitKcal!=null);
+  openSheet(`<h3>編輯飲食：${esc(m.foodName)}</h3>
+    <div class="small muted" style="margin-bottom:6px">${fmtDateLabel(m.date)}</div>
+    <label>${per100?'份量（公克 g）':'數量（單位：'+esc(m.serving||'份')+'）'}</label>
+    <input id="emAmt" inputmode="decimal" value="${m.amount}">
+    ${hasUnit?'<button class="btn-ghost btn-sm btn-block" id="recalc" style="margin-top:8px">依份量重新計算熱量／蛋白</button>':''}
+    <label>熱量 (kcal)</label><input id="emK" inputmode="decimal" value="${round(m.kcal)}">
+    <label>蛋白質 (g)</label><input id="emP" inputmode="decimal" value="${round(m.protein,1)}">
+    <button class="btn-accent btn-block" id="saveEm" style="margin-top:12px">儲存修改</button>`,()=>{
+    if(hasUnit){el('recalc').onclick=()=>{const a=num(el('emAmt').value);
+      const k=per100?m.unitKcal*a/100:m.unitKcal*a;const p=per100?m.unitProtein*a/100:m.unitProtein*a;
+      el('emK').value=round(k);el('emP').value=round(p,1);toast('已依份量重算，可再手動微調');};}
+    el('saveEm').onclick=async()=>{
+      const a=num(el('emAmt').value);if(a<=0)return toast('請輸入份量');
+      m.amount=a;m.amountLabel=per100?`${a}g`:`${a} ${m.serving||'份'}`;
+      m.kcal=num(el('emK').value);m.protein=num(el('emP').value);
+      await dbPut('meals',m);closeSheet();toast('已更新飲食');render();
+    };
   });
 }
 
@@ -754,7 +843,7 @@ async function viewMe(){
       </div>
       <input type="file" id="importFile" accept="application/json" style="display:none">
     </div>
-    <div class="small muted center" style="padding:10px">我的健身飲控教練 · 離線版 v1.0</div>
+    <div class="small muted center" style="padding:10px">我的健身飲控教練 · 離線版 v1.1（新增編輯功能）</div>
   </div>`;
 
   el('saveProfile').onclick=async()=>{
@@ -779,7 +868,7 @@ async function viewMe(){
 }
 
 async function openFoodManager(){
-  const foods=await dbGetAll('foods');
+  let foods=await dbGetAll('foods');
   let q='';
   openSheet(`<h3>食物資料庫</h3>
     <input id="mgSearch" placeholder="搜尋或輸入新食物名稱" autocomplete="off">
@@ -789,8 +878,10 @@ async function openFoodManager(){
     function paint(){
       q=search.value.trim();
       const f=foods.filter(x=>!q||x.name.includes(q)).slice(0,80);
-      listEl.innerHTML=f.map(x=>`<div class="list-item between"><div><b>${esc(x.name)}</b> <span class="tag">${esc(x.category)}</span><br><span class="small muted">${x.basis==='per100g'?x.kcal+'kcal/100g · '+x.protein+'g/100g':x.kcal+'kcal/'+esc(x.serving)+' · '+x.protein+'g'}</span></div>
-        ${x.custom?`<button class="del" data-delf="${x.id}">刪除</button>`:''}</div>`).join('');
+      listEl.innerHTML=f.map(x=>`<div class="list-item"><div class="between"><div><b>${esc(x.name)}</b> <span class="tag">${esc(x.category)}</span></div>
+        <div class="row" style="gap:6px"><button class="btn-sm btn-ghost" data-editf="${x.id}">✏️</button>${x.custom||x.category==='AI'?`<button class="del" data-delf="${x.id}">刪除</button>`:''}</div></div>
+        <div class="small muted">${x.basis==='per100g'?x.kcal+' kcal/100g · '+x.protein+'g/100g':x.kcal+' kcal/'+esc(x.serving)+' · '+x.protein+'g'}</div></div>`).join('');
+      listEl.querySelectorAll('[data-editf]').forEach(b=>b.onclick=()=>{const food=foods.find(z=>z.id===Number(b.dataset.editf));if(food)openEditFoodSheet(food,async()=>{foods=await dbGetAll('foods');openFoodManager();});});
       listEl.querySelectorAll('[data-delf]').forEach(b=>b.onclick=async()=>{await dbDel('foods',Number(b.dataset.delf));const i=foods.findIndex(z=>z.id===Number(b.dataset.delf));foods.splice(i,1);paint();toast('已刪除');});
     }
     el('addFood').onclick=async()=>{
@@ -803,6 +894,29 @@ async function openFoodManager(){
       foods.push({id,name,category:'自訂',kcal,protein,basis,serving,custom:true});paint();toast('已新增');
     };
     search.oninput=paint;paint();
+  });
+}
+
+/* 編輯食物資料庫項目（含 AI 加入的，可改成更精準數值） */
+function openEditFoodSheet(food,onDone){
+  openSheet(`<h3>編輯食物</h3>
+    <label>名稱</label><input id="efName" value="${esc(food.name)}">
+    <label>計算方式</label>
+    <select id="efBasis"><option value="per100g" ${food.basis==='per100g'?'selected':''}>每 100 公克</option><option value="perServing" ${food.basis!=='per100g'?'selected':''}>每份 / 每個</option></select>
+    <div id="efServingWrap" style="display:${food.basis==='per100g'?'none':'block'}"><label>份量描述（如 1顆 / 大杯）</label><input id="efServing" value="${esc(food.serving||'1份')}"></div>
+    <label id="efKL">熱量 (kcal)</label><input id="efK" inputmode="decimal" value="${food.kcal}">
+    <label id="efPL">蛋白質 (g)</label><input id="efP" inputmode="decimal" value="${food.protein}">
+    <button class="btn-accent btn-block" id="saveEf" style="margin-top:12px">儲存修改</button>`,()=>{
+    function sync(){const p100=el('efBasis').value==='per100g';el('efServingWrap').style.display=p100?'none':'block';
+      el('efKL').textContent='熱量 (kcal)'+(p100?'／每100g':'／每份');el('efPL').textContent='蛋白質 (g)'+(p100?'／每100g':'／每份');}
+    el('efBasis').onchange=sync;sync();
+    el('saveEf').onclick=async()=>{
+      food.name=el('efName').value.trim()||food.name;
+      food.basis=el('efBasis').value;
+      food.serving=food.basis==='perServing'?(el('efServing').value.trim()||'1份'):'100g';
+      food.kcal=num(el('efK').value);food.protein=num(el('efP').value);
+      await dbPut('foods',food);closeSheet();toast('已更新食物數值');if(onDone)onDone();
+    };
   });
 }
 
